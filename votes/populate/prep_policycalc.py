@@ -1,6 +1,8 @@
 """
-Store the duckdb connectors to share between functions
+Prepare the Parquet files used to calculate policy scores.
 """
+
+from __future__ import annotations
 
 from pathlib import Path
 
@@ -61,8 +63,7 @@ class pw_vote:
 )
 class policy_divisions_relevant:
     """
-    Expand the policy_votes tables with links to division_ids, and to time periods
-
+    Match each policy link to its division and the periods that include it.
     """
 
     query = """
@@ -82,24 +83,20 @@ class policy_divisions_relevant:
     left join 
         policy_comparison_period on (
             pw_division.date between policy_comparison_period.start_date and policy_comparison_period.end_date)
-    order by 
-        pw_division.id, policy_id, period_id
     """
 
 
 @duck.to_parquet(compiled_dir / "policy_votes_relevant.parquet", reuse_as_source=True)
 class votes_relevant:
     """
-    Limit the votes table to just those where the division is part of policy_votes
+    Keep votes in divisions linked to policies and identify the party of each voter.
     """
 
     query = """
     select 
         pw_vote.* exclude (division_id),
         effective_party_id: pd_org.id,
-        -- if effective_vote is aye then 1, no then -1, otherwise 0
         effective_vote_int: case when effective_vote = 'aye' then 1 when effective_vote = 'no' then -1 else 0 end,
-        -- when effective_vote is absent, then absent is 1
         absent_int: case when effective_vote = 'absent' then 1 else 0 end, 
         abstain_int: case when effective_vote = 'abstain' then 1 else 0 end,
         division_id: pw_division.id,
@@ -112,8 +109,6 @@ class votes_relevant:
         pd_org on (pw_vote.effective_party_slug = pd_org.slug)
     where
         pw_division.id in (select distinct decision_id from policy_votes)
-    order by
-        person_id, division_id
     """
 
 
@@ -122,7 +117,7 @@ class votes_relevant:
 )
 class policy_agreements_relevant:
     """
-    Expand the policy_agreements tables with links to division_ids, and to time periods
+    Match each policy link to its agreement and the periods that include it.
     """
 
     query = """
@@ -141,8 +136,6 @@ class policy_agreements_relevant:
     left join 
         policy_comparison_period on (
             pw_agreement.date between policy_comparison_period.start_date and policy_comparison_period.end_date)
-    order by
-        pw_agreement.id, policy_id, period_id
     """
 
 
@@ -151,7 +144,7 @@ class policy_agreements_relevant:
 )
 class collective_relevant:
     """
-    Calculate the people are are 'present' in Parliament when an agreement is reached
+    Identify who belonged to the chamber on the date of each agreement.
     """
 
     query = """
@@ -159,25 +152,24 @@ class collective_relevant:
         membership_id: pd_memberships.id,
         person_id: pd_memberships.person_id,
         pw_agreement.*,
-        decision_id: policy_agreements.decision_id,
+        decision_id: pw_agreement.id,
         effective_vote: 'collective'
     from
         pw_agreement
-    join
+    semi join
         policy_agreements on (pw_agreement.id = policy_agreements.decision_id)
     join
         pd_memberships on (pw_agreement.date between pd_memberships.start_date and pd_memberships.end_date
         and pd_memberships.chamber_id = pw_agreement.chamber_id)
-        
-    order by
-        person_id, pw_agreement.date, decision_id
     """
 
 
 @duck.as_view
 class relevant_parties_for_people:
     """
-    Ukip is in here to deal with the historic bit with the very short tenure of 2 MPs in the HoC.
+    List the parties we use for comparisons in each chamber.
+
+    We exclude UKIP because its two MPs served only briefly in the Commons.
     """
 
     query = """
@@ -200,8 +192,7 @@ class relevant_parties_for_people:
 @duck.as_view
 class relevant_people_divisions:
     """
-    We want to log at this point the people who have a connection to a specific policy
-    in a specific time period
+    Find the policies and periods covered by each member's division records.
     """
 
     query = """
@@ -219,8 +210,7 @@ class relevant_people_divisions:
 @duck.as_view
 class relevant_people_agreements:
     """
-    We want to log at this point the people who have a connection to a specific policy
-    in a specific time period
+    Find the policies and periods covered by agreements during each membership.
     """
 
     query = """
@@ -240,8 +230,8 @@ class relevant_people_agreements:
 )
 class relevant_people:
     """
-    This contains a mapping for every single policy relationship we should end up with
-    person_id, policy_id, period_id, chamber_id, party_id
+    List each member's policies and periods with their comparison parties.
+    Keep members who have no comparison party.
     """
 
     query = """
@@ -257,6 +247,6 @@ class relevant_people:
 
 
 @import_register.register("prep_policycalc", group=ImportOrder.PREP_POLICYCALC)
-def run_pre_calc(quiet: bool = False):
+def run_pre_calc(quiet: bool = False) -> None:
     with DuckQuery.connect() as cduck:
         cduck.compile(duck).run()

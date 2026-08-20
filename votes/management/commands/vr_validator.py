@@ -26,7 +26,8 @@ from ...models import (
     Policy,
     PolicyComparisonPeriod,
 )
-from ...populate.policycalc import PolicyPivotTable, get_connected_duck
+from ...populate.policycalc import PolicySelection, get_connected_duck
+from ...populate.policycalc_query import bulk_policy_pivot_query
 
 
 class Score(BaseModel):
@@ -421,21 +422,12 @@ def validate_approach(
     Python function.
     """
 
-    duck = get_connected_duck()
-
-    # get fast approach
-    df = (
-        PolicyPivotTable(
-            person_id=person_id,
-            party_id=party_id,
-            chamber_id=chamber_id,
-        )
-        .compile(duck)
-        .df()
-        .fillna(0)
+    selection = PolicySelection(
+        person_ids=[person_id], chamber_id=chamber_id, party_id=party_id
     )
-
-    # filter to the policy and period_id
+    with get_connected_duck() as duck:
+        duck.compile(selection.query()).run()
+        df = duck.compile(bulk_policy_pivot_query()).df()
 
     mask = (df["policy_id"] == policy_id) & (df["period_id"] == period_id)
     df = df[mask]
