@@ -8,8 +8,13 @@ import pytest
 
 from twfy_votes.helpers.duck import DuckResponse
 from twfy_votes.helpers.duck.core import ConnectedDuckQuery
+from votes.consts import PolicyDirection, PolicyStrength, VotePosition
+from votes.management.commands.vr_validator import Score
 from votes.populate.policycalc import PolicySelection, write_policy_distributions
-from votes.populate.policycalc_query import scored_bulk_policy_query
+from votes.populate.policycalc_query import (
+    bulk_policy_pivot_query,
+    scored_bulk_policy_query,
+)
 from votes.populate.prep_policycalc import collective_relevant
 
 
@@ -198,3 +203,36 @@ def test_division_in_two_policies_and_periods(db: duckdb.DuckDBPyConnection) -> 
         (2, 1, 0, [1], [2], 0.16),
         (2, 1, 1, [1], [1], 1),
     ]
+
+
+def test_validator_includes_agreements_without_divisions(
+    db: duckdb.DuckDBPyConnection,
+) -> None:
+    db.execute("""
+        insert into policy_agreements_relevant values (42, 1, 1, 1, '2020-01-01', 1, 1);
+    """)
+    records = db.execute(bulk_policy_pivot_query()).df().to_dict("records")
+    assert len(records) == 1
+    score = Score.model_validate(records[0])
+    assert score == Score(num_strong_agreements_same=1)
+    assert score != Score()
+
+
+def test_validator_classifies_tellers_abstentions_and_absences() -> None:
+    record = Score()
+    record.record_vote(
+        VotePosition.TELLNO, PolicyDirection.AGAINST, PolicyStrength.STRONG
+    )
+    record.record_vote(
+        VotePosition.TELLAYE, PolicyDirection.AGAINST, PolicyStrength.WEAK
+    )
+    record.record_vote(
+        VotePosition.ABSTAIN, PolicyDirection.AGREE, PolicyStrength.STRONG
+    )
+    record.record_vote(VotePosition.ABSENT, PolicyDirection.AGREE, PolicyStrength.WEAK)
+    assert record == Score(
+        num_strong_votes_same=1,
+        num_votes_different=1,
+        num_strong_votes_abstain=1,
+        num_votes_absent=1,
+    )

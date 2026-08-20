@@ -1,7 +1,8 @@
 """
-This module contains the 'slow' approach to calculating the policies.
-It is used to validate the 'fast' approach in vr_generator.py.
+Check the policy query against an independent count of votes in Python.
 """
+
+from __future__ import annotations
 
 import datetime
 from math import isclose
@@ -13,7 +14,7 @@ from django.db.models import Q
 
 import pandas as pd
 import rich
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, computed_field
 from tqdm import tqdm
 from typing_extensions import Self
 
@@ -43,14 +44,13 @@ class Score(BaseModel):
     num_strong_agreements_same: float = 0.0
     num_agreements_different: float = 0.0
     num_strong_agreements_different: float = 0.0
-    num_comparators: list[int] = Field(default_factory=list)
 
     def __eq__(self, other: Self) -> bool:
         return not self.tol_errors(other)
 
     def tol_errors(self, other: Self) -> list[str]:
         """
-        Allow 0.05 tolerance for floating point errors.
+        List vote counts that differ by more than the tolerance of 0.05.
         """
         errors: list[str] = []
 
@@ -66,6 +66,10 @@ class Score(BaseModel):
             "num_strong_votes_absent",
             "num_votes_abstain",
             "num_strong_votes_abstain",
+            "num_agreements_same",
+            "num_strong_agreements_same",
+            "num_agreements_different",
+            "num_strong_agreements_different",
         ]
 
         for field in fields:
@@ -88,10 +92,42 @@ class Score(BaseModel):
             + self.num_strong_votes_abstain
         )
 
-    def reduce(self):
+    def record_vote(
+        self, vote: VotePosition, alignment: PolicyDirection, strength: PolicyStrength
+    ) -> None:
         """
-        reduce each count to a fraction of the total vote.
-        The new total should be 1.
+        Count one member's vote against the position taken by the policy.
+        """
+        if alignment == PolicyDirection.NEUTRAL:
+            return
+        aligned = (
+            vote in (VotePosition.AYE, VotePosition.TELLAYE)
+            and alignment == PolicyDirection.AGREE
+        ) or (
+            vote in (VotePosition.NO, VotePosition.TELLNO)
+            and alignment == PolicyDirection.AGAINST
+        )
+        if strength == PolicyStrength.STRONG:
+            if vote == VotePosition.ABSTAIN:
+                self.num_strong_votes_abstain += 1
+            elif vote == VotePosition.ABSENT:
+                self.num_strong_votes_absent += 1
+            elif aligned:
+                self.num_strong_votes_same += 1
+            else:
+                self.num_strong_votes_different += 1
+        elif vote == VotePosition.ABSTAIN:
+            self.num_votes_abstain += 1
+        elif vote == VotePosition.ABSENT:
+            self.num_votes_absent += 1
+        elif aligned:
+            self.num_votes_same += 1
+        else:
+            self.num_votes_different += 1
+
+    def reduce(self) -> Self:
+        """
+        Return each vote count as a fraction of the total for this division.
         """
         new = self.model_copy()
         total = new.total_votes
@@ -133,59 +169,6 @@ class PolicyComparison(BaseModel):
         return target_eq and other_eq
 
 
-def get_party_members(party_slug: str):
-    duck = get_connected_duck()
-
-    query = """
-                select * from pd_memberships
-                where chamber = 'commons'
-                and effective_party_slug = {{ party }}
-                order by start_date asc
-    """
-
-    df = duck.compile(query, {"party": party_slug}).df()
-    df["end_date"] = df["end_date"].fillna("9999-12-31")
-    return df
-
-
-def get_party_members_or_person(party_slug: str, person_id: int):
-    duck = get_connected_duck()
-
-    query = """
-        select * from pd_memberships
-        where chamber = 'commons'
-        and (
-            effective_party_slug = {{ party }}
-        or
-            person_id = {{ person_id }}
-            )
-        order by start_date asc
-    """
-
-    df = duck.compile(query, {"party": party_slug, "person_id": person_id}).df()
-    df["end_date"] = df["end_date"].fillna("9999-12-31")
-    return df
-
-
-def get_mp_dates(person_id: int):
-    duck = get_connected_duck()
-
-    query = """
-    select 
-        person_id,
-        start_date,
-        end_date,
-        from pd_memberships
-        where chamber = 'commons'
-        and person_id = {{ person_id }}
-    order by start_date asc
-    """
-
-    df = duck.compile(query, {"person_id": person_id}).df()
-    df["end_date"] = df["end_date"].fillna("9999-12-31")
-    return df
-
-
 def get_scores_slow(
     *,
     person_id: int,
@@ -196,25 +179,21 @@ def get_scores_slow(
     debug: bool = False,
 ) -> PolicyComparison:
     """
-    This calculates the score a much slower way than the SQL method.
-    Wherever possible this has chosen a different approach to getting
-    information and processing it.
-    Ideally, this will agree with the less easy to read SQL method.
+    Count decisions one at a time using Django models to check the SQL calculation.
     """
-    comparsion_period = PolicyComparisonPeriod.objects.get(id=period_id)
+    comparison_period = PolicyComparisonPeriod.objects.get(id=period_id)
     policy = Policy.objects.get(id=policy_id)
     party = Organization.objects.get(id=party_id) if party_id else None
     person = Person.objects.get(id=person_id)
     chamber = Chamber.objects.get(id=chamber_id)
 
     member_score = Score()
-    other_score = Score()
 
     def debug_print(*args: Any, **kwargs: Any):
         if debug:
             print(*args, **kwargs)
 
-    # party member OR our person
+    # Include the member even if they have since changed party.
     party_members = Membership.objects.filter(chamber=chamber).filter(
         Q(effective_party=party) | Q(person=person)
     )
@@ -229,11 +208,10 @@ def get_scores_slow(
         mask = (mp_dates["start_date"] <= date) & (mp_dates["end_date"] >= date)
         return mask.any()
 
-    # iterate through all agreements
     for decision_link in policy.agreement_links.all():
         if not is_valid_date(decision_link.decision.date):
             continue
-        if not comparsion_period.is_valid_date(decision_link.decision.date):
+        if not comparison_period.is_valid_date(decision_link.decision.date):
             continue
         if decision_link.decision.chamber != chamber:
             continue
@@ -250,9 +228,10 @@ def get_scores_slow(
             else:
                 member_score.num_agreements_different += 1
 
-    # iterate through all divisions
+    # Both records include the same agreements, even when their votes differ.
+    other_score = member_score.model_copy(deep=True)
+
     for decision_link in policy.division_links.all():
-        # ignore neutral policies
         if decision_link.alignment == PolicyDirection.NEUTRAL:
             debug_print(f"policy neutral {decision_link.decision.id} - discarded")
             continue
@@ -260,143 +239,46 @@ def get_scores_slow(
             debug_print("policy out of chamber - discarded")
             continue
 
-        if not comparsion_period.is_valid_date(decision_link.decision.date):
+        if not comparison_period.is_valid_date(decision_link.decision.date):
             debug_print("policy not in comparison period - discarded")
             debug_print(f"date is {decision_link.decision.date}")
             debug_print(
-                f"period is {comparsion_period.start_date} - {comparsion_period.end_date}"
+                f"period is {comparison_period.start_date} - {comparison_period.end_date}"
             )
             continue
 
         if not is_valid_date(decision_link.decision.date):
             debug_print("person not a member of this date")
             debug_print(f"date is {decision_link.decision.date}")
-            # this person was not a member on this date
             continue
 
-        # get associated votes for this division
         votes = list(decision_link.decision.votes.all())
         if votes[0].division_id != decision_link.decision.id:
             raise ValueError("votes and division_id do not match")
         vote_lookup = {v.person.id: v for v in votes}
         date = decision_link.decision.date
 
-        # get all possible members on this date
         party_mask = (party_members["start_date"] <= date) & (
             party_members["end_date"] >= date
         )
-        is_strong = decision_link.strength == PolicyStrength.STRONG
-        rel_party_members = party_members[party_mask]
         other_this_vote_score = Score()
-
-        person_ids = rel_party_members["person_id"].astype(int).tolist()
-
-        debug_print(is_strong, decision_link.strength, decision_link.alignment)
-
-        # iterate through members in votes
-        vote_assigned = True
-        for _, member_series in rel_party_members.iterrows():
-            loop_person_id = int(member_series["person_id"])
-            is_target = person_id == loop_person_id
-            vote = vote_lookup.get(loop_person_id, None)
-
-            if is_target:
-                debug_print("this member is the target")
-                debug_print(vote)
+        for voter_id in party_members.loc[party_mask, "person_id"]:
+            vote = vote_lookup.get(voter_id)
             if vote is None:
-                raise ValueError("Vote not found")
-
-            else:
-                if vote_assigned is False:
-                    raise ValueError("Previous vote not assigned value")
-                vote_assigned = False
-                # this member did vote
-                # alignment tests if the vote is in the same direction as the policy
-                aligned = (
-                    vote.vote in [VotePosition.AYE, VotePosition.TELLAYE]
-                    and decision_link.alignment == PolicyDirection.AGREE
-                ) or (
-                    vote.vote in [VotePosition.NO, VotePosition.TELLNO]
-                    and decision_link.alignment == PolicyDirection.AGAINST
+                raise ValueError(
+                    f"No vote for person {voter_id} in division {decision_link.decision_id}"
                 )
-                is_abstention = vote.vote == VotePosition.ABSTAIN
-                is_absent = vote.vote == VotePosition.ABSENT
-                if is_target:
-                    if is_strong:
-                        if aligned:
-                            member_score.num_strong_votes_same += 1
-                            vote_assigned = True
-                        else:
-                            if is_abstention:
-                                member_score.num_strong_votes_abstain += 1
-                                vote_assigned = True
-                            else:
-                                if is_absent:
-                                    member_score.num_strong_votes_absent += 1
-                                    vote_assigned = True
-                                else:
-                                    member_score.num_strong_votes_different += 1
-                                    vote_assigned = True
-                    else:
-                        if aligned:
-                            member_score.num_votes_same += 1
-                            vote_assigned = True
-                        else:
-                            if is_abstention:
-                                member_score.num_votes_abstain += 1
-                                vote_assigned = True
-                            else:
-                                if is_absent:
-                                    member_score.num_votes_absent += 1
-                                    vote_assigned = True
-                                else:
-                                    member_score.num_votes_different += 1
-                                    vote_assigned = True
-                else:
-                    if is_strong:
-                        if aligned:
-                            other_this_vote_score.num_strong_votes_same += 1
-                            vote_assigned = True
-                        else:
-                            if is_abstention:
-                                other_this_vote_score.num_strong_votes_abstain += 1
-                                vote_assigned = True
-                            else:
-                                if is_absent:
-                                    other_this_vote_score.num_strong_votes_absent += 1
-                                    vote_assigned = True
-                                else:
-                                    other_this_vote_score.num_strong_votes_different += 1
-                                    vote_assigned = True
-                    else:
-                        if aligned:
-                            other_this_vote_score.num_votes_same += 1
-                            vote_assigned = True
-                        else:
-                            if is_abstention:
-                                other_this_vote_score.num_votes_abstain += 1
-                                vote_assigned = True
-                            else:
-                                if is_absent:
-                                    other_this_vote_score.num_votes_absent += 1
-                                    vote_assigned = True
-                                else:
-                                    other_this_vote_score.num_votes_different += 1
-                                    vote_assigned = True
+            record = member_score if voter_id == person_id else other_this_vote_score
+            record.record_vote(
+                vote.vote, decision_link.alignment, decision_link.strength
+            )
 
-        # for this vote, reduce the score to a fraction - so 'all other mps' cast '1' vote in total.
+        # Give each division equal weight, even if the party changed size.
         if other_this_vote_score.total_votes > 0:
             other_score += other_this_vote_score.reduce()
-        debug_print("Appending vote score")
-        debug_print(len(other_score.num_comparators))
-        other_score.num_comparators.append(len(person_ids) - 1)
-        member_score.num_comparators.append(1)
-        other_score.num_comparators.sort()
-        member_score.num_comparators.sort()
 
-        if other_score.total_votes == 0:
-            # assume this is a rare/absent party comparison
-            other_score = member_score
+    if other_score.total_votes == 0:
+        other_score = member_score
 
     return PolicyComparison(
         target_distribution=member_score, other_distribution=other_score
@@ -418,8 +300,7 @@ def validate_approach(
     debug: bool = False,
 ) -> ValidationResult:
     """
-    This function validates that the fast SQL approach reaches the same conclusions as the easier to follow
-    Python function.
+    Compare the SQL and Python vote counts for one member and comparison party.
     """
 
     selection = PolicySelection(
@@ -432,14 +313,13 @@ def validate_approach(
     mask = (df["policy_id"] == policy_id) & (df["period_id"] == period_id)
     df = df[mask]
 
-    di = df.set_index("is_target").to_dict("index")
-
+    records = df.set_index("is_target").to_dict("index")
+    member = Score.model_validate(records.get(1, {}))
     fast_approach = PolicyComparison(
-        target_distribution=(td := Score.model_validate(di[1]) if 1 in di else Score()),
-        other_distribution=Score.model_validate(di.get(0, td)),
+        target_distribution=member,
+        other_distribution=Score.model_validate(records[0]) if 0 in records else member,
     )
 
-    # get slow approach
     slow_approach = get_scores_slow(
         person_id=person_id,
         policy_id=policy_id,
@@ -449,7 +329,6 @@ def validate_approach(
         debug=debug,
     )
 
-    # validate if they're reaching the same conclusion
     result = slow_approach == fast_approach
 
     return ValidationResult(
@@ -459,8 +338,7 @@ def validate_approach(
 
 def test_policy_sample(sample: int = 50, policy_id: int | None = None) -> bool:
     """
-    Pick a random sample of policies and people and validate that the fast and slow approaches
-    reach the same conclusion.
+    Return True if any sampled voting record fails validation.
     """
 
     path = Path("data", "compiled", "relevant_person_policy_period.parquet")
@@ -508,7 +386,7 @@ def test_policy_sample(sample: int = 50, policy_id: int | None = None) -> bool:
 
 
 class Command(BaseCommand):
-    help = "Slow validate policy generation"
+    help = "Compare policy vote counts with an independent calculation in Python."
     message = ""
 
     def add_arguments(self, parser):
@@ -516,15 +394,10 @@ class Command(BaseCommand):
             "-q", "--quiet", action="store_true", help="Silence progress bars."
         )
 
-        # I need three options here
-        # an --model level an --group level and an --all level
-
-        # I need to be able to run a single model, a group of models or all models
-
         parser.add_argument(
             "--sample",
             type=int,
-            help="Test a sample of policies fast and slow",
+            help="Number of voting records to check (default 50).",
             nargs="?",
             default=50,
         )
@@ -532,7 +405,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--policy_id",
             type=int,
-            help="Test a single policy",
+            help="Limit the sample to this policy ID.",
             nargs="?",
             default=None,
         )
