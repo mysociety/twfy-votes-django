@@ -10,7 +10,7 @@ from twfy_votes.helpers.duck import DuckResponse
 from twfy_votes.helpers.duck.core import ConnectedDuckQuery
 from votes.consts import PolicyDirection, PolicyStrength, VotePosition
 from votes.management.commands.vr_validator import Score
-from votes.populate.policycalc import PolicySelection, write_policy_distributions
+from votes.populate.policycalc import PolicySelection, duck, write_policy_distributions
 from votes.populate.policycalc_query import (
     SCORED_QUERY,
     VALIDATION_QUERY,
@@ -24,6 +24,8 @@ def db() -> Iterator[duckdb.DuckDBPyConnection]:
     Set up the inputs for one member, one chamber and one comparison period.
     """
     with duckdb.connect() as db:
+        for function in duck.python_functions:
+            db.create_function(function.__name__, function)
         db.execute("""
             create table pd_memberships as
                 select 1 id, 1 person_id, 1 chamber_id,

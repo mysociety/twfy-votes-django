@@ -43,9 +43,9 @@ Both records use the same agreement counts. A full join keeps the member's recor
 
 ## How counts become a score
 
-Only strong links contribute to the score. Each vote or agreement against the policy adds one point, each abstention adds half a point and each decision in favour adds zero. Divide the points by the number of strong decisions, including abstentions and excluding absences. If the denominator is zero, the final score is −1.
+DuckDB passes the strong vote and agreement counts to [`calculate_policy_score`](../votes/policy_generation/scoring.py). Each decision against the policy adds ten points, an abstention adds five and a decision in favour adds zero. Divide the points by ten times the number of strong decisions, including abstentions and excluding absences. If the denominator is zero, the final score is −1.
 
-For example, if the division above is the only strong decision, the member scores 0. The comparison scores `(0.2 + 0.1 × 0.5) / 0.9 ≈ 0.278`. The denominator is 0.9 because one of the ten other members was absent.
+For example, if the division above is the only strong decision, the member scores 0. The comparison scores `(0.2 × 10 + 0.1 × 5) / 9 ≈ 0.278`. One of the ten other members was absent, so the party has nine points available out of ten.
 
 Absences limit how strongly we describe a voting record. We apply the following rules in order, counting only strong divisions. Agreements do not enter the absence calculation.
 
@@ -68,4 +68,4 @@ The count and scoring steps run in a single DuckDB query. [`DuckQuery.as_cte`](.
 
 With the prepared files and database in place, run `python manage.py vr_validator --sample 50` to check a random sample. [The validator](../votes/management/commands/vr_validator.py) compares the division and agreement counts for both records with an independent Python calculation. It allows an absolute difference of 0.05 per count.
 
-Run `pytest tests/test_policycalc.py` to check the SQL scores and partial updates without a populated database. The tests include changes of party, agreements shared by several policies and scores at the absence thresholds.
+Run `pytest tests/test_scoring.py tests/test_policycalc.py` to check the Python scoring rules, their use in DuckDB and partial updates without a populated database. The tests include changes of party, agreements shared by several policies and scores at the absence thresholds.

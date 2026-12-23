@@ -1,39 +1,81 @@
 """
-Calculate voting records for members and their comparison parties in DuckDB.
+This file compiles a policy comparison query to calculate voting
+comparisons with parties.
 
-Each row in selected_targets pairs a member with a comparison party in one
-chamber. Both queries use the same counts. The importer also calculates
-distance scores for the member and the other members of the party.
+What we want to produce
+-----------------------
+The importer in policycalc.py gives us a table called selected_targets.
+Each target is a person, a chamber and a party to compare them with. For
+each target, policy and comparison period we produce up to two rows.
+
+* is_target = 1 records how the member voted.
+* is_target = 0 records how the other members of the comparison party voted.
+
+Both rows carry the target's person_id. For example, two members of the same
+party can have different comparison rows because we leave out a different
+person each time. Each row gets its own distance_score. A score of 0 means
+complete agreement with the policy, 1 means complete disagreement and -1
+means there was nothing to score.
+
+How to read the query
+---------------------
+Each class decorated with @duck.as_cte defines a common table expression
+(CTE). You can read these as named steps in one SQL query. The two SELECTs
+at the bottom use the same steps but return different parts of the result.
+
+1. Find the divisions the member could take part in.
+
+   A division is a decision with a recorded vote. eligible_divisions uses
+   dates of chamber membership, so we can compare someone who changed party
+   with either party over their whole time in the chamber. member_votes
+   looks up their vote before matching the division to each relevant policy
+   and period. An aye can support one policy and oppose another.
+
+2. Count the member and the rest of the party separately.
+
+   target_by_division records whether the member voted with the policy,
+   voted against it, abstained or was absent.
+   A missing vote row leaves us with no individual result for that division.
+
+   To avoid counting the same party's votes for every member, we calculate
+   party_division_votes once per party and division. party_contributions
+   works out which votes supported the policy and whether the totals include
+   the member. comparison_by_division subtracts their contribution if so.
+   If nobody else remains, we omit that division from the comparison.
+
+3. Give each division equal weight, then add up the divisions.
+
+   target_comparison and party_comparison share the SQL template
+   COMPARISON_AGGREGATION. For each division it divides each count by the
+   number of people contributing to that record, then sums the fractions
+   by policy and period. For the member the denominator is always one. If
+   six of ten other party members voted with the policy, the comparison
+   gains 0.6 votes in favour. A split of 60 out of 100 contributes the same
+   amount. We keep separate totals for strong and weak policy links.
+
+4. Include decisions made without a division.
+
+   When the chamber agrees collectively, there are no individual votes to
+   compare. target_agreements counts those decisions during the member's
+   time in the chamber. combined_divisions_and_agreements adds the same
+   agreement counts to both records.
+   The full join keeps the member's record even if there were only
+   agreements. The left join adds agreements to a party comparison only
+   where a division has already given us one.
+
+5. Return the counts or calculate a score.
+
+   results fills missing counts with zero and finds the first and last
+   years covered by either kind of decision. VALIDATION_QUERY returns the
+   counts for comparison with the independent Python calculation in
+   vr_validator.py. SCORED_QUERY passes the strong counts to the Python
+   function calculate_policy_score and includes the policy hash so the
+   importer can tell when a policy has changed.
 """
 
 from __future__ import annotations
 
 from twfy_votes.helpers.duck import DuckQuery
-
-COMPARISON_AGGREGATION = """
-select
-    person_id,
-    chamber_id,
-    party_id,
-    period_id,
-    policy_id,
-    is_target,
-    num_votes_same: sum(agreed::double / total) filter (where strong_int = 0),
-    num_strong_votes_same: sum(agreed::double / total) filter (where strong_int = 1),
-    num_votes_different: sum(disagreed::double / total) filter (where strong_int = 0),
-    num_strong_votes_different: sum(disagreed::double / total) filter (where strong_int = 1),
-    num_votes_absent: sum(absent::double / total) filter (where strong_int = 0),
-    num_strong_votes_absent: sum(absent::double / total) filter (where strong_int = 1),
-    num_votes_abstain: sum(abstained::double / total) filter (where strong_int = 0),
-    num_strong_votes_abstain: sum(abstained::double / total) filter (where strong_int = 1),
-    -- The public download pairs each division with its count by list position.
-    division_ids: list(division_id),
-    num_comparators: {comparators},
-    start_year: min(division_year),
-    end_year: max(division_year)
-from {source}
-group by person_id, chamber_id, party_id, period_id, policy_id, is_target
-"""
 
 duck = DuckQuery()
 
@@ -85,7 +127,11 @@ class member_votes:
 @duck.as_cte()
 class party_division_votes:
     """
-    Count each party's votes once per division, before applying policy directions.
+    Count the ayes, noes, abstentions and absences for each party in a division.
+
+    Everyone we compare with this party starts with the same totals. We keep
+    ayes and noes separate because the same division can count towards several
+    policies, and an aye may support one policy and oppose another.
     """
 
     query = """
@@ -105,7 +151,12 @@ class party_division_votes:
 @duck.as_cte()
 class party_contributions:
     """
-    Identify which part of each party total belongs to the member.
+    Work out how many party members voted for and against each policy, and
+    how much the member we're comparing contributed to those counts.
+
+    If the member had already left the party by the date of the division,
+    their vote is outside the party totals. In that case all the member_*
+    columns are zero, so the next step keeps the whole party as the comparison.
     """
 
     query = """
@@ -130,7 +181,12 @@ class party_contributions:
 @duck.as_cte()
 class comparison_by_division:
     """
-    Omit the comparison when the member was the only person in the party.
+    Count how the other members of the comparison party voted in one division.
+
+    For example, if seven of eleven party members supported the policy and
+    the member we're comparing was one of the seven, we subtract one from
+    both agreed and total. That leaves six supporters out of ten. If nobody
+    remains, we skip this division in the party's record.
     """
 
     query = """
@@ -150,6 +206,11 @@ class comparison_by_division:
 
 @duck.as_cte()
 class target_by_division:
+    """
+    Count the member's own contribution to each division. Include recorded
+    absences, but skip divisions where the member has no vote record.
+    """
+
     query = """
     select
         person_id, chamber_id, party_id, period_id, policy_id,
@@ -162,9 +223,42 @@ class target_by_division:
     """
 
 
+COMPARISON_AGGREGATION = """
+select
+    person_id,
+    chamber_id,
+    party_id,
+    period_id,
+    policy_id,
+    is_target,
+    num_votes_same: sum(agreed::double / total) filter (where strong_int = 0),
+    num_strong_votes_same: sum(agreed::double / total) filter (where strong_int = 1),
+    num_votes_different: sum(disagreed::double / total) filter (where strong_int = 0),
+    num_strong_votes_different: sum(disagreed::double / total) filter (where strong_int = 1),
+    num_votes_absent: sum(absent::double / total) filter (where strong_int = 0),
+    num_strong_votes_absent: sum(absent::double / total) filter (where strong_int = 1),
+    num_votes_abstain: sum(abstained::double / total) filter (where strong_int = 0),
+    num_strong_votes_abstain: sum(abstained::double / total) filter (where strong_int = 1),
+    -- The public download pairs each division with its count by list position.
+    division_ids: list(division_id),
+    num_comparators: {comparators},
+    start_year: min(division_year),
+    end_year: max(division_year)
+from {source}
+group by person_id, chamber_id, party_id, period_id, policy_id, is_target
+"""
+
+
 @duck.as_cte()
 class target_comparison:
-    # Every division in the member's own record has exactly one contributor.
+    """
+    Summarise the member's own voting record for each policy and period.
+
+    Each division contributes one to a single category, such as agreement
+    or absence. The member is the sole contributor, so every entry in
+    num_comparators is one, regardless of the size of their party.
+    """
+
     query = COMPARISON_AGGREGATION.format(
         source="target_by_division",
         comparators="list_transform(division_ids, division -> 1::double)",
@@ -173,6 +267,19 @@ class target_comparison:
 
 @duck.as_cte()
 class party_comparison:
+    """
+    Summarise how the other party members voted over the same policy and period.
+
+    We divide each count by the number of other members in that division
+    before adding it to the record. Six supporters out of ten contribute
+    0.6 votes in favour. Three out of five in the next division add another
+    0.6, giving 1.2 across the two divisions. This gives both divisions equal
+    weight even though the party changed size.
+
+    num_comparators records the number of other members for each division,
+    including those who abstained or were absent.
+    """
+
     query = COMPARISON_AGGREGATION.format(
         source="comparison_by_division",
         comparators="list((agreed + disagreed + abstained + absent)::double)",
@@ -206,7 +313,7 @@ class target_agreements:
 
 
 @duck.as_cte()
-class combined:
+class combined_divisions_and_agreements:
     """
     An agreement can create a member record on its own. A party comparison
     needs at least one division with another member to compare against.
@@ -240,89 +347,28 @@ class results:
         person_id_1: if(agreement_start_year is null, 0, person_id),
         coalesce(columns('^num_(strong_)?agreements_'), 0),
         party_id
-    from combined
+    from combined_divisions_and_agreements
     """
 
 
-# The validator checks counts, so render its query before registering the scoring rules.
 VALIDATION_QUERY = duck.render_ctes(
     "select * exclude (division_ids, num_comparators, person_id_1) from results"
 )
 
 
-@duck.as_cte()
-class score_inputs:
-    """
-    Give each strong decision ten points for disagreement and five for
-    abstention. Count absences separately when deciding whether to cap the score.
-    """
-
-    query = """
-    select
-        results.*,
-        score_points: 10.0 * (num_strong_votes_different + num_strong_agreements_different)
-            + 5.0 * num_strong_votes_abstain,
-        available_points: 10.0 * (
-            num_strong_votes_same + num_strong_votes_different
-            + num_strong_agreements_same + num_strong_agreements_different
-            + num_strong_votes_abstain
-        ),
-        strong_vote_total: num_strong_votes_same + num_strong_votes_different
-            + num_strong_votes_absent + num_strong_votes_abstain
-    from results
-    """
-
-
-@duck.as_cte()
-class initial_score:
-    """
-    Calculate the distance score, using -1 when no points were available.
-    """
-
-    query = """
-    select
-        score_inputs.*,
-        uncapped_score: if(available_points = 0, -1.0, score_points / available_points),
-        -- Parallel sums can differ slightly at the cut-offs. Round only
-        -- for comparisons so the stored counts keep their precision.
-        absent_at_least_a_third: num_strong_votes_absent > 0
-            and round(num_strong_votes_absent, 12) >= round(strong_vote_total / 3.0, 12)
-    from score_inputs
-    """
-
-
-@duck.as_cte()
-class absence_capped_score:
-    """
-    Limit extreme scores when the member or party missed more than one strong vote.
-    """
-
-    query = """
-    select
-        initial_score.*,
-        once_capped_score: case
-            when num_strong_votes_absent > 1 and uncapped_score <= 0.05 then 0.06
-            when num_strong_votes_absent > 1 and uncapped_score >= 0.95 then 0.94
-            else uncapped_score
-        end
-    from initial_score
-    """
-
-
 SCORED_QUERY = duck.render_ctes("""
     select
-        absence_capped_score.* exclude (
-            score_points, available_points, strong_vote_total, uncapped_score,
-            once_capped_score, absent_at_least_a_third, party_id
-        ),
+        results.* exclude (party_id),
         policy_hash.policy_hash,
-        distance_score: case
-            when available_points = 0 then -1.0
-            when absent_at_least_a_third and round(once_capped_score, 12) <= 0.15 then 0.16
-            when absent_at_least_a_third and round(once_capped_score, 12) >= 0.85 then 0.84
-            else once_capped_score
-        end,
-        absence_capped_score.party_id
-    from absence_capped_score
+        distance_score: calculate_policy_score(
+            num_strong_votes_same,
+            num_strong_votes_different,
+            num_strong_votes_absent,
+            num_strong_votes_abstain,
+            num_strong_agreements_same,
+            num_strong_agreements_different
+        ),
+        results.party_id
+    from results
     join policy_hash using (policy_id)
 """)

@@ -15,11 +15,13 @@ import rich
 from twfy_votes.helpers.duck import DuckQuery, DuckResponse
 from twfy_votes.helpers.duck.core import ConnectedDuckQuery
 from votes.models import VoteDistribution
+from votes.policy_generation.scoring import calculate_policy_score
 
 from .policycalc_query import SCORED_QUERY
 from .register import ImportOrder, import_register
 
 duck = DuckQuery(postgres_database_settings=settings.DATABASES["default"])
+duck.python_function(calculate_policy_score)
 
 BASE_DIR = Path(settings.BASE_DIR)
 compiled_dir = Path(BASE_DIR, "data", "compiled")

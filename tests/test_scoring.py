@@ -1,6 +1,9 @@
-import pandas as pd
+from __future__ import annotations
 
-from votes.policy_generation.scoring import ScoreFloatPair
+import pandas as pd
+import pytest
+
+from votes.policy_generation.scoring import ScoreFloatPair, calculate_policy_score
 from votes.policy_generation.scoring import SimplifiedScore as SimplifiedScoreBase
 
 SimplifiedScore = SimplifiedScoreBase[float]
@@ -325,3 +328,42 @@ def test_series_logic():
         ),
     )
     assert result.iloc[0] == 0.5, "Expected score to be 0.5 when all votes are abstain"
+
+
+@pytest.mark.parametrize(
+    "same, different, absent, expected",
+    [
+        (19.0, 1.0, 2.0, 0.06),
+        (1.0, 19.0, 2.0, 0.94),
+        (17.0, 3.0, 10.0, 0.16),
+        (3.0, 17.0, 10.0, 0.84),
+        (2.0, 0.0, 0.9999999999999999, 0.16),
+        (2.0, 0.0, 0.99999, 0.0),
+        (48.0, 3.0, 7.0, 3 / 51),
+        (0.0, 0.0, 2.0, -1.0),
+    ],
+)
+def test_absence_thresholds(
+    same: float, different: float, absent: float, expected: float
+) -> None:
+    assert calculate_policy_score(same, different, absent, 0, 0, 0) == expected
+
+
+def test_series_uses_the_same_absence_rules_as_individual_records() -> None:
+    index = pd.Index(["agreement only", "between thresholds", "one third"])
+
+    def counts(first: float, second: float, third: float) -> ScoreFloatPair[pd.Series]:
+        return ScoreFloatPair(
+            weak=pd.Series(0.0, index=index),
+            strong=pd.Series([first, second, third], index=index),
+        )
+
+    result = SimplifiedScoreSeries.score(
+        votes_same=counts(0, 48, 2),
+        votes_different=counts(0, 3, 0),
+        votes_absent=counts(0, 7, 1),
+        votes_abstain=counts(0, 0, 0),
+        agreements_same=counts(1, 0, 0),
+        agreements_different=counts(0, 0, 0),
+    )
+    pd.testing.assert_series_equal(result, pd.Series([0, 3 / 51, 0.16], index=index))

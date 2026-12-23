@@ -67,5 +67,5 @@ def test_policycalc_is_one_query_with_named_materialized_stages() -> None:
 
 def test_validation_query_stops_before_scoring() -> None:
     assert "results AS (" in VALIDATION_QUERY
-    assert "score_inputs AS (" not in VALIDATION_QUERY
-    assert "score_inputs AS (" in SCORED_QUERY
+    assert "calculate_policy_score(" not in VALIDATION_QUERY
+    assert "calculate_policy_score(" in SCORED_QUERY

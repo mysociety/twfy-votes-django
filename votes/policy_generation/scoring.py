@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Generic, Protocol, TypeGuard, TypeVar
+from typing import Generic, Protocol, TypeVar
 
 import pandas as pd
 
@@ -11,38 +11,16 @@ ScoreType = TypeVar("ScoreType", float, pd.Series)
 @dataclass
 class ScoreFloatPair(Generic[ScoreType]):
     """
-    Group the counts of strong and weak votes to have less variables to pass around.
+    Keep the weak and strong counts for one voting outcome together.
     """
 
     weak: ScoreType
     strong: ScoreType
 
-    def add(self, other: ScoreFloatPair) -> ScoreFloatPair:
-        return ScoreFloatPair(
-            weak=self.weak + other.weak,
-            strong=self.strong + other.strong,
-        )
-
-    def divide(self, other: float) -> ScoreFloatPair:
-        return ScoreFloatPair(
-            weak=self.weak / other,
-            strong=self.strong / other,
-        )
-
-
-def is_vectorised_pair(val: object) -> TypeGuard[ScoreFloatPair[pd.Series]]:
-    """Determines whether all objects in the list are strings"""
-    return (
-        isinstance(val, ScoreFloatPair)
-        and isinstance(val.weak, pd.Series)
-        and isinstance(val.strong, pd.Series)
-    )
-
 
 class ScoringFuncProtocol(Protocol, Generic[ScoreType]):
     """
-    Set a protocol for scoring functions to validate
-    correct order of arguments and return type.
+    Define the counts each policy scoring method accepts.
     """
 
     @staticmethod
@@ -57,7 +35,50 @@ class ScoringFuncProtocol(Protocol, Generic[ScoreType]):
     ) -> ScoreType: ...
 
 
-ScoringFuncType = TypeVar("ScoringFuncType", bound=ScoringFuncProtocol)
+def calculate_policy_score(
+    votes_same: float,
+    votes_different: float,
+    votes_absent: float,
+    votes_abstain: float,
+    agreements_same: float,
+    agreements_different: float,
+) -> float:
+    """
+    Calculate the distance from a policy using only strong decisions.
+
+    Disagreement costs ten points and abstention costs five. Absences limit
+    how strongly we describe the record without adding points to the score.
+    """
+    available_points = 10 * (
+        votes_same
+        + votes_different
+        + agreements_same
+        + agreements_different
+        + votes_abstain
+    )
+    if available_points == 0:
+        return -1.0
+
+    points = 10 * (votes_different + agreements_different) + 5 * votes_abstain
+    score = points / available_points
+
+    # More than one absence rules out describing the record as “consistently”.
+    if votes_absent > 1:
+        if score <= 0.05:
+            score = 0.06
+        elif score >= 0.95:
+            score = 0.94
+
+    # Missing at least a third of divisions also rules out “almost always”.
+    # Round only the comparisons because party fractions can sum in any order.
+    divisions = votes_same + votes_different + votes_absent + votes_abstain
+    if votes_absent > 0 and round(votes_absent, 12) >= round(divisions / 3, 12):
+        if round(score, 12) <= 0.15:
+            score = 0.16
+        elif round(score, 12) >= 0.85:
+            score = 0.84
+
+    return score
 
 
 class SimplifiedScore(ScoringFuncProtocol, Generic[ScoreType]):
@@ -72,109 +93,24 @@ class SimplifiedScore(ScoringFuncProtocol, Generic[ScoreType]):
         agreements_different: ScoreFloatPair[ScoreType],
     ) -> ScoreType:
         """
-        This is a simplified version of the public whip scoring system.
-        Weak weight votes are 'informative' only, and have no score.
-
-        Absences do not move the needle - but do impose a cap on the most extreme scores.
-        More than 1 strong absence prevents a score of 0.05 or 0.95 plus.
-        More than 1/3 strong absences prevents a score of 0.15 or 0.85 plus.
-        Abstensions are recorded as present - but half the value of a weak vote.
-
-        Strong agreements are counted the same as votes.
-
+        Apply the same scoring rules to a single record or a series of records.
         """
-
-        vote_weight = ScoreFloatPair(weak=0.0, strong=10.0)
-        agreement_weight = vote_weight
-        abstain_total_weight = vote_weight
-        abstain_weight = vote_weight.divide(2)  # abstain is half marks
-        absence_weight = ScoreFloatPair(
-            weak=0.0, strong=0.0
-        )  # absences are worth nothing
-        absence_total_weight = ScoreFloatPair(weak=0.0, strong=0.0)  # out of nothing
-
-        points = (
-            vote_weight.weak * votes_different.weak
-            + vote_weight.strong * votes_different.strong
-            + absence_weight.weak * votes_absent.weak
-            + absence_weight.strong * votes_absent.strong
-            + abstain_weight.weak * votes_abstain.weak
-            + abstain_weight.strong * votes_abstain.strong
-            + agreement_weight.weak * agreements_different.weak
-            + agreement_weight.strong * agreements_different.strong
-        )
-
-        avaliable_points = (
-            vote_weight.weak * (votes_same.weak + votes_different.weak)
-            + vote_weight.strong * (votes_same.strong + votes_different.strong)
-            + agreement_weight.weak * (agreements_same.weak + agreements_different.weak)
-            + agreement_weight.strong
-            * (agreements_same.strong + agreements_different.strong)
-            + absence_total_weight.weak * votes_absent.weak
-            + absence_total_weight.strong * votes_absent.strong
-            + abstain_total_weight.weak * votes_abstain.weak
-            + abstain_total_weight.strong * votes_abstain.strong
-        )
-
-        total = (
-            votes_same.strong
-            + votes_different.strong
-            + votes_absent.strong
-            + votes_abstain.strong
-        )
-
-        if (
-            isinstance(points, pd.Series)
-            and isinstance(avaliable_points, pd.Series)
-            and isinstance(votes_absent.strong, pd.Series)
-            and isinstance(total, pd.Series)
-        ):
-            score = points / avaliable_points
-
-            # where more than one strong absence prevents a score of 0.05 or 0.95
-            score = score.where(
-                ~(votes_absent.strong > 1), score.clip(lower=0.06, upper=0.94)
+        counts = [
+            votes_same.strong,
+            votes_different.strong,
+            votes_absent.strong,
+            votes_abstain.strong,
+            agreements_same.strong,
+            agreements_different.strong,
+        ]
+        if isinstance(votes_same.strong, pd.Series):
+            frame = pd.concat(counts, axis=1)
+            return pd.Series(
+                [
+                    calculate_policy_score(*row)
+                    for row in frame.itertuples(index=False, name=None)
+                ],
+                index=frame.index,
+                dtype=float,
             )
-
-            # if more than one-third absent vote cap the score to prevent an 'almost always'
-            score = score.where(
-                ~(votes_absent.strong >= total / 3),
-                score.clip(lower=0.16, upper=0.84),
-            )
-
-            # any inf scores should be -1
-            return score.where(avaliable_points != 0, -1)
-
-        elif (
-            isinstance(points, float)
-            and isinstance(avaliable_points, float)
-            and isinstance(votes_absent.strong, float)
-            and isinstance(total, float)
-        ):
-            if avaliable_points == 0:
-                return -1.0
-
-            score = points / avaliable_points
-
-            # here we are using the absences as a way of capping the descriptions avaliable
-            # we do this rather than give scores because we don't want more absences to drive to the middle of the roaedll
-            # but do want to avoid language that suggests a lack of absences in the underlying votes.
-            # the cap reflects where twfy switches its language.
-
-            # if more than one absent vote cap the score to prevent a 'consistently'
-            if votes_absent.strong > 1:
-                if score <= 0.05:
-                    score = 0.06
-                elif score >= 0.95:
-                    score = 0.94
-
-            # if more than one-third absent vote cap the score to prevent an 'almost always'
-            if votes_absent.strong > 0 and votes_absent.strong >= total / 3:
-                if score <= 0.15:
-                    score = 0.16
-                elif score >= 0.85:
-                    score = 0.84
-
-            return score
-        else:
-            raise ValueError("Something's wrong with typing!")
+        return calculate_policy_score(*counts)
