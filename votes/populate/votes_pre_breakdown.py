@@ -2,7 +2,6 @@ from pathlib import Path
 
 from django.conf import settings
 
-import pandas as pd
 import rich
 
 from twfy_votes.helpers.duck import DuckQuery
@@ -31,11 +30,11 @@ class reduce_votes:
     args = ["votes"]
     macro = """
         case
-            when array_contains(list(votes), 'tellno') then 'tellno'
-            when array_contains(list(votes), 'tellaye') then 'tellaye'
-            when array_contains(list(votes), 'both') then 'abstain'
-            when array_contains(list(votes), 'no') then 'no'
-            when array_contains(list(votes), 'aye') then 'aye'
+            when bool_or(votes = 'tellno') then 'tellno'
+            when bool_or(votes = 'tellaye') then 'tellaye'
+            when bool_or(votes = 'both') then 'abstain'
+            when bool_or(votes = 'no') then 'no'
+            when bool_or(votes = 'aye') then 'aye'
             else last(votes)
         end
     """
@@ -250,23 +249,28 @@ class calculate_votes:
     """
 
 
+@duck.as_query
+class vote_key_counts:
+    query = f"""
+        SELECT count(*), count(DISTINCT (division_id, person_id))
+        FROM read_parquet('{votes_with_parties}')
+    """
+
+
 @import_register.register("votes_pre_breakdown", group=ImportOrder.PRE_BREAKDOWNS)
-def import_votes(quiet: bool = False):
-    # better on memory to write straight out as parquet, close duckdb and read in the parquet
+def import_votes(quiet: bool = False) -> None:
     with DuckQuery.connect() as query:
-        query.compile(duck).run()
+        counts = query.compile(duck).response.fetchone()
 
-    df = pd.read_parquet(votes_with_parties)
+    if counts is None:
+        raise RuntimeError("Vote count query returned no row")
 
-    df["key"] = df["division_id"].astype(str) + "-" + df["person_id"].astype(str)
+    row_count, key_count = counts
 
-    all_keys = df["key"].unique()
-
-    # check for duplicates
-    if len(all_keys) != len(df):
+    if key_count != row_count:
         raise ValueError("Duplicate keys found in the votes table")
 
     if not quiet:
         rich.print(
-            f"Calculated votes table has [green]{len(df)}[/green] rows, duplicate check [green]passed[/green]"
+            f"Calculated votes table has [green]{row_count}[/green] rows, duplicate check [green]passed[/green]"
         )
