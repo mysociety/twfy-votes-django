@@ -183,6 +183,13 @@ class ScotBill(BaseModel):
         # fetch stages - which we need to get the first date
         # to get the url
         scot_stages = ScotBillStage.fetch_data()
+        # some bills have an invalid date - ignore these
+        invalid_bill_ids = {
+            stage.BillID
+            for stage in scot_stages
+            if stage.StageDate == datetime.datetime.min
+        }
+        scot_data = [bill for bill in scot_data if bill.ID not in invalid_bill_ids]
         scot_lookup = {x.BillID: x for x in scot_stages}
         # add stages to bills
         for bill in scot_data:
