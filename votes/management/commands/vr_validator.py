@@ -28,7 +28,7 @@ from ...models import (
     PolicyComparisonPeriod,
 )
 from ...populate.policycalc import PolicySelection, get_connected_duck
-from ...populate.policycalc_query import bulk_policy_pivot_query
+from ...populate.policycalc_query import VALIDATION_QUERY
 
 
 class Score(BaseModel):
@@ -308,7 +308,7 @@ def validate_approach(
     )
     with get_connected_duck() as duck:
         duck.compile(selection.query()).run()
-        df = duck.compile(bulk_policy_pivot_query()).df()
+        df = duck.compile(VALIDATION_QUERY).df()
 
     mask = (df["policy_id"] == policy_id) & (df["period_id"] == period_id)
     df = df[mask]

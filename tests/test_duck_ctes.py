@@ -4,7 +4,7 @@ import duckdb
 import pytest
 
 from twfy_votes.helpers.duck import DuckQuery
-from votes.populate.policycalc_query import scored_bulk_policy_query
+from votes.populate.policycalc_query import SCORED_QUERY, VALIDATION_QUERY
 
 
 def test_cte_pipeline_renders_and_executes_as_one_query() -> None:
@@ -57,9 +57,15 @@ def test_cte_pipeline_requires_at_least_one_stage() -> None:
 
 
 def test_policycalc_is_one_query_with_named_materialized_stages() -> None:
-    query = scored_bulk_policy_query()
+    assert SCORED_QUERY.count("WITH\n") == 1
+    assert "member_votes AS MATERIALIZED" in SCORED_QUERY
+    assert "target_agreements AS MATERIALIZED" in SCORED_QUERY
+    assert SCORED_QUERY.index("eligible_divisions AS") < SCORED_QUERY.index(
+        "target_by_division AS"
+    )
 
-    assert query.count("WITH\n") == 1
-    assert "member_votes AS MATERIALIZED" in query
-    assert "target_agreements AS MATERIALIZED" in query
-    assert query.index("eligible_divisions AS") < query.index("target_by_division AS")
+
+def test_validation_query_stops_before_scoring() -> None:
+    assert "results AS (" in VALIDATION_QUERY
+    assert "score_inputs AS (" not in VALIDATION_QUERY
+    assert "score_inputs AS (" in SCORED_QUERY

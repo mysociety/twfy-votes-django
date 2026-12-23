@@ -12,8 +12,8 @@ from votes.consts import PolicyDirection, PolicyStrength, VotePosition
 from votes.management.commands.vr_validator import Score
 from votes.populate.policycalc import PolicySelection, write_policy_distributions
 from votes.populate.policycalc_query import (
-    bulk_policy_pivot_query,
-    scored_bulk_policy_query,
+    SCORED_QUERY,
+    VALIDATION_QUERY,
 )
 from votes.populate.prep_policycalc import collective_relevant
 
@@ -66,7 +66,7 @@ def test_shared_agreement(db: duckdb.DuckDBPyConnection) -> None:
     assert db.execute(f"""
         select policy_id, is_target, num_strong_agreements_same,
                num_strong_agreements_different, distance_score
-        from ({scored_bulk_policy_query()}) order by policy_id
+        from ({SCORED_QUERY}) order by policy_id
     """).fetchall() == [(1, 1, 1, 0, 0), (2, 1, 0, 1, 1)]
 
 
@@ -84,7 +84,7 @@ def test_party_change(db: duckdb.DuckDBPyConnection) -> None:
         select is_target, num_strong_votes_same, num_strong_votes_different,
                num_strong_votes_abstain, num_strong_agreements_different,
                start_year, end_year, distance_score
-        from ({scored_bulk_policy_query()}) order by is_target
+        from ({SCORED_QUERY}) order by is_target
     """).fetchall()
     assert rows == [
         (0, 1, 0.5, 0.5, 1, 2019, 2021, 1.75 / 3),
@@ -115,7 +115,7 @@ def test_single_member_party(
             from policy_divisions_relevant;
     """)
     assert db.execute(f"""
-        select is_target, distance_score from ({scored_bulk_policy_query()})
+        select is_target, distance_score from ({SCORED_QUERY})
     """).fetchall() == [(1, expected)]
 
 
@@ -124,9 +124,7 @@ def test_agreement_stays_in_its_chamber(db: duckdb.DuckDBPyConnection) -> None:
         insert into relevant_person_policy_period values (1, 2, 10, 1, 1);
         insert into policy_agreements_relevant values (42, 1, 1, 1, '2020-01-01', 1, 1);
     """)
-    assert db.execute(
-        f"select chamber_id from ({scored_bulk_policy_query()})"
-    ).fetchall() == [(1,)]
+    assert db.execute(f"select chamber_id from ({SCORED_QUERY})").fetchall() == [(1,)]
 
 
 def test_partial_update_keeps_unselected_records(
@@ -177,7 +175,7 @@ def test_missing_vote_does_not_hide_agreement(db: duckdb.DuckDBPyConnection) -> 
         insert into policy_votes_relevant values (1, 2, 10, -1, 0, 0);
     """)
     assert db.execute(f"""
-        select is_target, distance_score from ({scored_bulk_policy_query()})
+        select is_target, distance_score from ({SCORED_QUERY})
         order by is_target
     """).fetchall() == [(0, 0.5), (1, 0)]
 
@@ -194,7 +192,7 @@ def test_division_in_two_policies_and_periods(db: duckdb.DuckDBPyConnection) -> 
     """)
     assert db.execute(f"""
         select policy_id, period_id, is_target, division_ids, num_comparators, distance_score
-        from ({scored_bulk_policy_query()}) order by policy_id, period_id, is_target
+        from ({SCORED_QUERY}) order by policy_id, period_id, is_target
     """).fetchall() == [
         (1, 1, 0, [1], [2], 0.84),
         (1, 1, 1, [1], [1], 0),
@@ -211,7 +209,7 @@ def test_validator_includes_agreements_without_divisions(
     db.execute("""
         insert into policy_agreements_relevant values (42, 1, 1, 1, '2020-01-01', 1, 1);
     """)
-    records = db.execute(bulk_policy_pivot_query()).df().to_dict("records")
+    records = db.execute(VALIDATION_QUERY).df().to_dict("records")
     assert len(records) == 1
     score = Score.model_validate(records[0])
     assert score == Score(num_strong_agreements_same=1)

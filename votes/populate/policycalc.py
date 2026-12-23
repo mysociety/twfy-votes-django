@@ -16,7 +16,7 @@ from twfy_votes.helpers.duck import DuckQuery, DuckResponse
 from twfy_votes.helpers.duck.core import ConnectedDuckQuery
 from votes.models import VoteDistribution
 
-from .policycalc_query import scored_bulk_policy_query
+from .policycalc_query import SCORED_QUERY
 from .register import ImportOrder, import_register
 
 duck = DuckQuery(postgres_database_settings=settings.DATABASES["default"])
@@ -163,7 +163,7 @@ def write_policy_distributions(
 
     results = f"""
         select scored.* exclude (party_id), party_id: nullif(scored.party_id, 0)
-        from ({scored_bulk_policy_query()}) as scored
+        from ({SCORED_QUERY}) as scored
     """
     if merge:
         results += """
